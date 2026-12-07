@@ -111,6 +111,10 @@ spec:
         app.kubernetes.io/component: telegram-bot-api
         phenogram.io/data-plane-pool: {{ $pool.name | quote }}
     spec:
+      {{- with $pool.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ include "phenogram.serviceAccountName" $root }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $root.Values.dataPlane.official.terminationGracePeriodSeconds }}
@@ -170,7 +174,7 @@ spec:
               containerPort: {{ $root.Values.dataPlane.official.port }}
               protocol: TCP
           volumeMounts:
-            - name: telegram-data
+            - name: {{ default "telegram-data" $pool.persistence.claimTemplateName }}
               mountPath: {{ $root.Values.dataPlane.official.dataDir }}
             - name: telegram-tmp
               mountPath: /tmp
@@ -229,7 +233,7 @@ spec:
               containerPort: {{ $root.Values.dataPlane.official.fileServer.port }}
               protocol: TCP
           volumeMounts:
-            - name: telegram-data
+            - name: {{ default "telegram-data" $pool.persistence.claimTemplateName }}
               mountPath: {{ $root.Values.dataPlane.official.dataDir }}
               readOnly: true
           # No readiness or liveness probe: a file-sidecar failure must not
@@ -311,7 +315,7 @@ spec:
         {{- end }}
   volumeClaimTemplates:
     - metadata:
-        name: telegram-data
+        name: {{ default "telegram-data" $pool.persistence.claimTemplateName }}
         labels:
           {{- include "phenogram.labels" $root | nindent 10 }}
           app.kubernetes.io/component: telegram-bot-api

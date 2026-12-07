@@ -2,6 +2,10 @@ fullnameOverride: phenogram
 
 replicaCount: 1
 
+# Cloud verification and the Standard pool require Telegram connectivity.
+nodeSelector:
+  kubernetes.io/hostname: fin
+
 imagePullSecrets:
   - name: phenogram-ghcr
 
@@ -106,11 +110,14 @@ dataPlane:
     pools:
       - name: standard
         localMode: false
+        nodeSelector:
+          kubernetes.io/hostname: fin
         persistence:
-          storageClass: standard
+          claimTemplateName: telegram-fin
+          storageClass: unified-apps-ha
           accessModes:
             - ReadWriteOnce
-          size: 20Gi
+          size: 2Gi
           retain: true
       - name: local
         localMode: true
