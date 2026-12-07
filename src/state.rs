@@ -30,6 +30,7 @@ pub struct AppState {
     /// Short-lived capabilities for files returned by a successful Bot View
     /// action before the detached timeline write becomes visible.
     pub pending_media: PendingMediaCapabilities,
+    pub(crate) telemetry_receipts: Arc<crate::data_plane::TelemetryReceipts>,
 }
 
 impl AppState {
@@ -66,6 +67,7 @@ impl AppState {
             observation_budget: Arc::new(Semaphore::new(128)),
             api_call_observation_budget: Arc::new(Semaphore::new(32)),
             pending_media: PendingMediaCapabilities::default(),
+            telemetry_receipts: Arc::default(),
         })
     }
 }

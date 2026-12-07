@@ -7,6 +7,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::{
@@ -166,6 +167,65 @@ struct TelemetryAccepted {
     unknown: usize,
 }
 
+/// A gateway retries the same body when its two-second request times out.
+/// Keep the database write alive across disconnects and answer retries only
+/// after it finishes. Store only digests and counts, never message payloads.
+#[derive(Default)]
+pub(crate) struct TelemetryReceipts {
+    entries: std::sync::Mutex<std::collections::HashMap<[u8; 32], Receipt>>,
+}
+
+struct Receipt {
+    started: std::time::Instant,
+    result: tokio::sync::watch::Receiver<Option<usize>>,
+}
+
+impl TelemetryReceipts {
+    fn submit(
+        &self,
+        digest: [u8; 32],
+        write: impl std::future::Future<Output = crate::error::Result<usize>> + Send + 'static,
+    ) -> Option<tokio::sync::watch::Receiver<Option<usize>>> {
+        let mut entries = self.entries.lock().ok()?;
+        // Never evict an active write. A closed channel with no result means
+        // the attempt failed, so the next request is allowed to retry it.
+        entries.retain(|_, r| {
+            r.result.has_changed().is_ok()
+                || (r.result.borrow().is_some() && r.started.elapsed().as_secs() < 300)
+        });
+        if let Some(r) = entries.get(&digest) {
+            return Some(r.result.clone());
+        }
+        if entries.len() >= 128 {
+            let oldest = entries
+                .iter()
+                .filter(|(_, r)| r.result.borrow().is_some())
+                .min_by_key(|(_, r)| r.started)
+                .map(|(key, _)| *key)?;
+            entries.remove(&oldest);
+        }
+        let (tx, result) = tokio::sync::watch::channel(None);
+        entries.insert(
+            digest,
+            Receipt {
+                started: std::time::Instant::now(),
+                result: result.clone(),
+            },
+        );
+        tokio::spawn(async move {
+            match write.await {
+                Ok(accepted) => {
+                    tx.send_replace(Some(accepted));
+                }
+                Err(error) => {
+                    tracing::warn!(error = ?error, "could not store data-plane telemetry")
+                }
+            }
+        });
+        Some(result)
+    }
+}
+
 pub async fn telemetry(State(state): State<AppState>, request: Request) -> Response {
     if let Some(response) = internal_request_rejection(&state, request.headers()) {
         return response;
@@ -201,8 +261,17 @@ pub async fn telemetry(State(state): State<AppState>, request: Request) -> Respo
         }
     };
     let total = events.len();
-    match insert_telemetry(&state, events).await {
-        Ok(accepted) => {
+    let receipts = state.telemetry_receipts.clone();
+    let digest = Sha256::digest(&body).into();
+    let accepted = match receipts.submit(
+        digest,
+        async move { insert_telemetry(&state, events).await },
+    ) {
+        Some(mut result) => result.wait_for(Option::is_some).await.ok().and_then(|r| *r),
+        None => None,
+    };
+    match accepted {
+        Some(accepted) => {
             let mut response = Json(TelemetryAccepted {
                 ok: true,
                 accepted,
@@ -215,14 +284,11 @@ pub async fn telemetry(State(state): State<AppState>, request: Request) -> Respo
             );
             response
         }
-        Err(error) => {
-            tracing::warn!(error = ?error, "could not store data-plane telemetry");
-            json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "telemetry_unavailable",
-                "Telemetry is temporarily unavailable",
-            )
-        }
+        None => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "telemetry_unavailable",
+            "Telemetry is temporarily unavailable",
+        ),
     }
 }
 
@@ -816,5 +882,53 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_telemetry(batch).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnected_client_and_retries_share_a_single_committed_result() {
+        let receipts = super::TelemetryReceipts::default();
+        let (finish, permit) = tokio::sync::oneshot::channel();
+        let first = receipts
+            .submit([1; 32], async move {
+                permit.await.unwrap();
+                Ok(7)
+            })
+            .unwrap();
+        drop(first);
+        let mut retry = receipts.submit([1; 32], async { Ok(99) }).unwrap();
+        assert_eq!(*retry.borrow(), None);
+        finish.send(()).unwrap();
+        assert_eq!(*retry.wait_for(Option::is_some).await.unwrap(), Some(7));
+        let again = receipts.submit([1; 32], async { Ok(99) }).unwrap();
+        assert_eq!(*again.borrow(), Some(7));
+        let mut other = receipts.submit([2; 32], async { Ok(2) }).unwrap();
+        assert_eq!(*other.wait_for(Option::is_some).await.unwrap(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn failed_batch_is_not_acknowledged_and_can_be_retried() {
+        let receipts = super::TelemetryReceipts::default();
+        let mut failed = receipts
+            .submit([3; 32], async { Err(crate::error::AppError::Internal) })
+            .unwrap();
+        assert!(failed.wait_for(Option::is_some).await.is_err());
+        let mut retry = receipts.submit([3; 32], async { Ok(1) }).unwrap();
+        assert_eq!(*retry.wait_for(Option::is_some).await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn pending_batches_are_bounded_and_never_displaced() {
+        let receipts = super::TelemetryReceipts::default();
+        for key in 0..128 {
+            assert!(receipts.submit([key; 32], std::future::pending()).is_some());
+        }
+        assert!(receipts.submit([128; 32], async { Ok(1) }).is_none());
+        assert!(
+            receipts
+                .submit([0; 32], async { Ok(2) })
+                .unwrap()
+                .borrow()
+                .is_none()
+        );
     }
 }
