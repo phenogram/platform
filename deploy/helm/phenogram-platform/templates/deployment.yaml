@@ -168,10 +168,14 @@ spec:
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+          # Exercise the HTTP runtime without querying PostgreSQL.
           livenessProbe:
             httpGet:
-              path: /api/health
+              path: /assets/runtime.js
               port: http
+              httpHeaders:
+                - name: Host
+                  value: {{ (urlParse .Values.config.appBaseUrl).host | quote }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}

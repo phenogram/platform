@@ -22,3 +22,15 @@ Every application write tests the freshly read workload UID, resource version
 and previous image. Admission must preserve the rest of the migrated runtime
 specification. A failed or uncertain rollout stops for inspection; it never
 reapplies an old source-cluster manifest or rolls database contents backward.
+
+## Platform probes
+
+The image release preserves these probes. Check the existing Deployment after
+any change to the application host or assets. Startup and readiness use
+`/api/health` and require PostgreSQL. Liveness uses `/assets/runtime.js` with
+the application Host header, served from in-process configuration. A database
+outage should remove the platform from service without restarting its process.
+Before removing this asset, move liveness to another database-independent
+HTTP handler. Verify both endpoints on the running pod and watch the Ready
+endpoint throughout a rolling update. To revert only this check, restore the
+liveness path to `/api/health` and remove its Host header.
